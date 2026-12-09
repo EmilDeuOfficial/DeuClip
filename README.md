@@ -16,6 +16,7 @@ DeuClip is a lightweight clip tool for Windows. It keeps the last seconds of you
 - Screen selection in a dropdown with monitor name, resolution and a primary monitor marker, the capture restarts on change
 - Output folder via the native folder dialog, default is `Videos\Clips`, created when needed
 - Windows toast after saving ("Clip gespeichert" with the file name) and on errors, a click on the toast opens the clip
+- The on-screen notification appears the moment you press the hotkey ("Clip wird gespeichert ...") and is replaced by the result a moment later. A failure shows a second, red notification that stays longer
 - Small on-screen notification at the bottom left of the recorded monitor (green for saved, red for failed), a click on it opens the clip, it never takes focus and is excluded from screen capture, so it does not appear in clips
 - If the buffer is too short, everything available is saved and the notification says so
 - File name: `clip_YYYY-MM-DD_HH-MM-SS_<hotkey number>.mp4`

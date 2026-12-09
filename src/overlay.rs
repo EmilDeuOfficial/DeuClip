@@ -38,6 +38,8 @@ const TEXT: (u8, u8, u8) = (0xE5, 0xE5, 0xE5);
 const TEXT_DIM: (u8, u8, u8) = (0x9A, 0x9A, 0x9A);
 
 const SHOW_MS: u32 = 4500;
+/// Failures stay longer, so they are not missed.
+const ERROR_SHOW_MS: u32 = 8000;
 const TIMER_HIDE: usize = 1;
 const TIMER_FADE: usize = 2;
 /// Re-asserts the top position, some games keep pushing their own window to the top.
@@ -47,6 +49,8 @@ struct State {
     ok: bool,
     /// A click opens the last clip.
     clickable: bool,
+    /// How long the notification stays, in milliseconds.
+    hold_ms: u32,
     title: String,
     detail: String,
     alpha: u8,
@@ -55,6 +59,7 @@ struct State {
 static STATE: Mutex<State> = Mutex::new(State {
     ok: true,
     clickable: false,
+    hold_ms: SHOW_MS,
     title: String::new(),
     detail: String::new(),
     alpha: 255,
@@ -92,18 +97,19 @@ pub fn set_anchor(x: i32, y: i32) {
 
 /// Shows the notification for a few seconds. A new one replaces the current one.
 pub fn show(ok: bool, title: &str, detail: &str) {
-    post(ok, false, title, detail);
+    post(ok, false, if ok { SHOW_MS } else { ERROR_SHOW_MS }, title, detail);
 }
 
 /// Like `show` for a saved clip: a click on the notification opens the clip.
 pub fn show_clip(title: &str, detail: &str) {
-    post(true, true, title, detail);
+    post(true, true, SHOW_MS, title, detail);
 }
 
-fn post(ok: bool, clickable: bool, title: &str, detail: &str) {
+fn post(ok: bool, clickable: bool, hold_ms: u32, title: &str, detail: &str) {
     if let Ok(mut s) = STATE.lock() {
         s.ok = ok;
         s.clickable = clickable;
+        s.hold_ms = hold_ms;
         s.title = title.to_string();
         s.detail = detail.to_string();
     }
@@ -215,7 +221,8 @@ unsafe fn present(hwnd: HWND) {
     // The system owns the region after this call.
     SetWindowRgn(hwnd, Some(region), true);
     let _ = InvalidateRect(Some(hwnd), None, true);
-    SetTimer(Some(hwnd), TIMER_HIDE, SHOW_MS, None);
+    let hold = STATE.lock().map(|s| s.hold_ms).unwrap_or(SHOW_MS);
+    SetTimer(Some(hwnd), TIMER_HIDE, hold, None);
     SetTimer(Some(hwnd), TIMER_TOP, 200, None);
 }
 

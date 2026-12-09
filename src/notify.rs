@@ -42,6 +42,18 @@ pub fn beep(ok: bool) {
     }
 }
 
+/// Very short tick: a save has started (only with sound on).
+pub fn tick() {
+    if !SOUND.load(Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("deuclip-tick".into())
+        .spawn(|| unsafe {
+            let _ = Beep(1000, 35);
+        });
+}
+
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")

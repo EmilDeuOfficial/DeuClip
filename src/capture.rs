@@ -126,6 +126,11 @@ pub enum Event {
     State(RecState),
     /// A problem that does not stop the capture (e.g. the microphone is blocked).
     Notice(String),
+    /// A save was requested and is running now: the notification must not wait for the result.
+    SaveStarted {
+        slot: usize,
+        duration: u32,
+    },
     Saved {
         slot: usize,
         path: PathBuf,
@@ -1230,6 +1235,8 @@ impl Manager {
     }
 
     fn save(&mut self, slot: usize, duration: u32) {
+        // Instant feedback: joining the segments takes a moment.
+        self.emit(Event::SaveStarted { slot, duration });
         let (Some(dir), Some(settings)) = (self.buffer_dir.clone(), self.settings.as_ref()) else {
             self.emit(Event::SaveFailed {
                 slot,

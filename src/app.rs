@@ -138,6 +138,15 @@ impl DeuClipApp {
                             overlay::show_clip(&title, &format!("{name}\nZum Öffnen klicken"));
                             notify::beep(true);
                         }
+                        Event::SaveStarted { duration, .. } => {
+                            // Shown right away, the result replaces it a moment later.
+                            overlay::show(
+                                true,
+                                "Clip wird gespeichert ...",
+                                &format!("Die letzten {duration} Sekunden"),
+                            );
+                            notify::tick();
+                        }
                         Event::SaveFailed { message, .. } => {
                             notify::error(message);
                             overlay::show(false, "Clip nicht gespeichert", message);
@@ -415,6 +424,9 @@ impl DeuClipApp {
             match ev {
                 Event::State(s) => self.rec_state = s,
                 Event::Notice(m) => self.info = Some((m, true)),
+                Event::SaveStarted { slot, .. } => {
+                    self.info = Some((format!("Hotkey {}: speichere Clip ...", slot + 1), false));
+                }
                 Event::Saved {
                     slot,
                     path,
