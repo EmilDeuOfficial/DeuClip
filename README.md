@@ -12,6 +12,7 @@ DeuClip is a lightweight clip tool for Windows. It keeps the last seconds of you
 - Two independent global hotkeys, each with its own clip length (5 to 600 seconds, validated in the GUI)
 - A third hotkey opens the last saved clip (default `Ctrl+Alt+F11`)
 - Hotkeys are recorded by pressing them (key plus optional Ctrl, Alt, Shift, Win), duplicate combinations are rejected
+- Hotkeys also work in games that swallow registered hotkeys: DeuClip additionally watches the key state directly
 - Clear error message when a combination is already taken by another application
 - Screen selection in a dropdown with monitor name, resolution and a primary monitor marker, the capture restarts on change
 - Output folder via the native folder dialog, default is `Videos\Clips`, created when needed

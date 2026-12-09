@@ -90,9 +90,72 @@ pub fn win_key_down() -> bool {
     }
 }
 
+/// Virtual key code of a key, for the polling fallback.
+fn vk_for(key: Key) -> Option<i32> {
+    let name = format!("{key:?}");
+    let b = name.as_bytes();
+    // Letters and digits: A-Z and Num0-Num9.
+    if b.len() == 1 && b[0].is_ascii_uppercase() {
+        return Some(b[0] as i32);
+    }
+    if let Some(d) = name.strip_prefix("Num") {
+        if let Ok(n) = d.parse::<i32>() {
+            if (0..=9).contains(&n) {
+                return Some(0x30 + n);
+            }
+        }
+    }
+    // Function keys F1-F24.
+    if let Some(n) = name.strip_prefix('F').and_then(|d| d.parse::<i32>().ok()) {
+        if (1..=24).contains(&n) {
+            return Some(0x70 + n - 1);
+        }
+    }
+    Some(match key {
+        Key::ArrowLeft => 0x25,
+        Key::ArrowUp => 0x26,
+        Key::ArrowRight => 0x27,
+        Key::ArrowDown => 0x28,
+        Key::Space => 0x20,
+        Key::Enter => 0x0D,
+        Key::Tab => 0x09,
+        Key::Backspace => 0x08,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::Home => 0x24,
+        Key::End => 0x23,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::Comma => 0xBC,
+        Key::Period => 0xBE,
+        Key::Minus => 0xBD,
+        Key::Semicolon => 0xBA,
+        Key::Slash => 0xBF,
+        Key::Backslash => 0xDC,
+        Key::Backtick => 0xC0,
+        Key::OpenBracket => 0xDB,
+        Key::CloseBracket => 0xDD,
+        Key::Quote => 0xDE,
+        Key::Equals => 0xBB,
+        _ => return None,
+    })
+}
+
+/// A combination the polling fallback watches.
+#[derive(Clone, Copy)]
+struct Poll {
+    vk: i32,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+}
+
 struct Shared {
     ids: Mutex<[Option<u32>; 3]>,
     durations: Mutex<[u32; 2]>,
+    polls: Mutex<[Option<Poll>; 3]>,
+    last: Mutex<[Option<Instant>; 3]>,
 }
 
 pub struct HotkeyService {
@@ -108,6 +171,8 @@ impl HotkeyService {
         let shared = Arc::new(Shared {
             ids: Mutex::new([None, None, None]),
             durations: Mutex::new(durations),
+            polls: Mutex::new([None, None, None]),
+            last: Mutex::new([None, None, None]),
         });
 
         let (manager, init_error) = match GlobalHotKeyManager::new() {
@@ -122,11 +187,21 @@ impl HotkeyService {
         };
 
         let thread_shared = Arc::clone(&shared);
+        let thread_commands = commands.clone();
         let spawned = std::thread::Builder::new()
             .name("deuclip-hotkeys".into())
-            .spawn(move || listener(thread_shared, commands));
+            .spawn(move || listener(thread_shared, thread_commands));
         if let Err(e) = spawned {
             log::error!("Could not start the hotkey thread: {e}");
+        }
+
+        // Fallback for games that swallow the registered hotkeys.
+        let poll_shared = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("deuclip-hotkey-poll".into())
+            .spawn(move || poller(poll_shared, commands));
+        if let Err(e) = spawned {
+            log::error!("Could not start the hotkey poll thread: {e}");
         }
 
         Self {
@@ -146,6 +221,16 @@ impl HotkeyService {
     /// Registers the hotkey of a slot again. Errors are worded for display.
     pub fn set_slot(&mut self, slot: usize, spec: &HotkeySpec) -> Result<(), String> {
         self.clear_slot(slot);
+        // The polling fallback works even if registering fails.
+        if let (Some(key), Ok(mut polls)) = (Key::from_name(&spec.key), self.shared.polls.lock()) {
+            polls[slot] = vk_for(key).map(|vk| Poll {
+                vk,
+                ctrl: spec.ctrl,
+                alt: spec.alt,
+                shift: spec.shift,
+                win: spec.win,
+            });
+        }
         let Some(manager) = self.manager.as_ref() else {
             return Err(self
                 .init_error
@@ -185,6 +270,9 @@ impl HotkeyService {
         if let Ok(mut ids) = self.shared.ids.lock() {
             ids[slot] = None;
         }
+        if let Ok(mut polls) = self.shared.polls.lock() {
+            polls[slot] = None;
+        }
     }
 
     /// Releases all hotkeys (e.g. while recording a new combination).
@@ -195,9 +283,33 @@ impl HotkeyService {
     }
 }
 
+/// Runs the action of a slot. Returns false if the engine is gone.
+/// Key repeat and the double path (hotkey event plus polling) are debounced.
+fn fire(shared: &Shared, commands: &Sender<Command>, slot: usize, via: &str) -> bool {
+    {
+        let Ok(mut last) = shared.last.lock() else {
+            return true;
+        };
+        if let Some(t) = last[slot] {
+            if t.elapsed() < Duration::from_millis(1500) {
+                return true;
+            }
+        }
+        last[slot] = Some(Instant::now());
+    }
+    // Slot 3 opens the last clip, the others save a clip.
+    if slot == 2 {
+        log::info!("Hotkey 3 triggered via {via} (open last clip)");
+        crate::lastclip::open_last();
+        return true;
+    }
+    let duration = shared.durations.lock().map(|d| d[slot]).unwrap_or(30);
+    log::info!("Hotkey {} triggered via {via} ({} s)", slot + 1, duration);
+    commands.send(Command::Save { slot, duration }).is_ok()
+}
+
 fn listener(shared: Arc<Shared>, commands: Sender<Command>) {
     let receiver = GlobalHotKeyEvent::receiver();
-    let mut last: [Option<Instant>; 3] = [None, None, None];
     while let Ok(event) = receiver.recv() {
         if event.state != HotKeyState::Pressed {
             continue;
@@ -207,23 +319,42 @@ fn listener(shared: Arc<Shared>, commands: Sender<Command>) {
             Err(_) => None,
         };
         let Some(slot) = slot else { continue };
-        // Ignore key repeat while the key is held.
-        if let Some(t) = last[slot] {
-            if t.elapsed() < Duration::from_millis(1500) {
-                continue;
-            }
-        }
-        last[slot] = Some(Instant::now());
-        // Slot 3 opens the last clip, the others save a clip.
-        if slot == 2 {
-            log::info!("Hotkey 3 triggered (open last clip)");
-            crate::lastclip::open_last();
-            continue;
-        }
-        let duration = shared.durations.lock().map(|d| d[slot]).unwrap_or(30);
-        log::info!("Hotkey {} triggered ({} s)", slot + 1, duration);
-        if commands.send(Command::Save { slot, duration }).is_err() {
+        if !fire(&shared, &commands, slot, "event") {
             break;
+        }
+    }
+}
+
+fn key_down(vk: i32) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+/// Watches the key state directly. Some games (anti-cheat, raw input)
+/// stop registered hotkeys from arriving, the key state stays readable.
+fn poller(shared: Arc<Shared>, commands: Sender<Command>) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_MENU, VK_SHIFT};
+    let mut was_down = [false; 3];
+    loop {
+        std::thread::sleep(Duration::from_millis(15));
+        let polls = match shared.polls.lock() {
+            Ok(p) => *p,
+            Err(_) => return,
+        };
+        for (slot, poll) in polls.iter().enumerate() {
+            let Some(p) = poll else {
+                was_down[slot] = false;
+                continue;
+            };
+            let down = key_down(p.vk)
+                && key_down(VK_CONTROL.0 as i32) == p.ctrl
+                && key_down(VK_MENU.0 as i32) == p.alt
+                && key_down(VK_SHIFT.0 as i32) == p.shift
+                && win_key_down() == p.win;
+            if down && !was_down[slot] && !fire(&shared, &commands, slot, "polling") {
+                return;
+            }
+            was_down[slot] = down;
         }
     }
 }
