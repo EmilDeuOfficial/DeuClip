@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod autostart;
 mod capture;
+mod cloak;
 mod config;
 mod hotkeys;
 mod instance;

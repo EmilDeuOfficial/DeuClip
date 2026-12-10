@@ -6,7 +6,7 @@ use crate::hotkeys::{self, HotkeyService};
 use crate::instance::Instance;
 use crate::tray::{Tray, TrayAction};
 use crate::updater::{self, Release};
-use crate::{autostart, lastclip, notify, overlay, theme};
+use crate::{autostart, cloak, lastclip, notify, overlay, theme};
 use eframe::egui::{
     self, vec2, Align, Button, CornerRadius, Frame, Label, Layout, Margin, RichText, Stroke,
     TextEdit,
@@ -78,6 +78,8 @@ pub struct DeuClipApp {
     updates_on: Arc<AtomicBool>,
     /// Number of frames in which the window must still be hidden after an autostart.
     hide_frames_left: u8,
+    /// Set after a hidden start until the window is shown for the first time.
+    cloak: Option<cloak::Cloak>,
     _instance: Instance,
 }
 
@@ -212,6 +214,12 @@ impl DeuClipApp {
         if background && tray.is_none() {
             cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         }
+        // Keeps the window off the screen while eframe shows it for its first frame.
+        let cloak = if background && tray_ok {
+            cloak::Cloak::new(cc)
+        } else {
+            None
+        };
         autostart::refresh();
 
         // Background update check: shortly after the start, then every 6 hours.
@@ -269,6 +277,7 @@ impl DeuClipApp {
             update_notified: None,
             updates_on,
             hide_frames_left: if background && tray_ok { 4 } else { 0 },
+            cloak,
             _instance: instance,
         };
         app.apply_hotkey(0);
@@ -703,7 +712,11 @@ impl DeuClipApp {
 
     // ----- Tray and background -------------------------------------------
 
-    fn show_window(&self, ctx: &egui::Context) {
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hide_frames_left = 0;
+        if let Some(cloak) = self.cloak.take() {
+            cloak.lift();
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
