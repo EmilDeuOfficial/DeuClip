@@ -29,6 +29,7 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+use windows::Win32::System::Threading::{SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -398,6 +399,34 @@ fn assign_to_job(job: &Job, child: &Child) {
 }
 
 // ---------------------------------------------------------------------------
+// Priority
+// ---------------------------------------------------------------------------
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn D3DKMTSetProcessSchedulingPriorityClass(process: HANDLE, class: i32) -> i32;
+}
+
+/// D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH.
+const GPU_PRIORITY_HIGH: i32 = 4;
+
+/// A game that uses the whole GPU leaves FFmpeg too little time: the clip stutters.
+/// Like other recorders, FFmpeg gets a higher GPU and CPU priority. It needs very
+/// little of both, so the game keeps its frame rate.
+fn raise_priority(child: &Child) {
+    let process = HANDLE(child.as_raw_handle());
+    unsafe {
+        let status = D3DKMTSetProcessSchedulingPriorityClass(process, GPU_PRIORITY_HIGH);
+        if status != 0 {
+            log::warn!("Could not raise the GPU priority of FFmpeg: {status:#010x}");
+        }
+        if let Err(e) = SetPriorityClass(process, ABOVE_NORMAL_PRIORITY_CLASS) {
+            log::warn!("Could not raise the CPU priority of FFmpeg: {e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // FFmpeg invocation
 // ---------------------------------------------------------------------------
 
@@ -445,6 +474,19 @@ fn candidates(p: &Probe, scaled: bool) -> Vec<Candidate> {
         list.push(Candidate { enc: Enc::Amf, direct: false });
     }
     list.push(Candidate { enc: Enc::X264, direct: false });
+    list
+}
+
+/// Order in which the candidates are tried. The encoder that worked last comes first,
+/// but its GPU path stays ahead of its CPU path. The GPU path gets a second try,
+/// it can fail just because the screen is switching at that moment.
+fn attempt_order(mut list: Vec<Candidate>, working: Option<Enc>) -> Vec<Candidate> {
+    if let Some(enc) = working {
+        list.sort_by_key(|c| c.enc != enc);
+    }
+    if let Some(first) = list.first().copied().filter(|c| c.direct) {
+        list.insert(0, first);
+    }
     list
 }
 
@@ -511,9 +553,10 @@ fn build_args(
     match cand.enc {
         Enc::Nvenc => {
             // Spatial AQ spends more bits on dark and flat areas, where blocks show up first.
-            let preset = if s.quality == Quality::High { "p5" } else { "p4" };
+            // Preset p2 keeps the video encoder of the GPU free for the game: p5 used about
+            // 2.5 times as much for hardly any visible gain at this bitrate.
             push(&[
-                "-c:v", "h264_nvenc", "-preset", preset, "-tune", "hq", "-rc", "vbr", "-cq", &q,
+                "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", &q,
                 "-b:v", "0", "-maxrate", "100M", "-bufsize", "200M", "-spatial-aq", "1",
                 "-aq-strength", "8",
             ]);
@@ -858,7 +901,7 @@ struct Manager {
     /// Segment folder. Survives an interrupted FFmpeg so that clips can still be saved.
     buffer_dir: Option<PathBuf>,
     /// Encoder that worked last, tried first after an interruption.
-    working: Option<(Enc, bool)>,
+    working: Option<Enc>,
     /// false after Stop or before the first Start: no automatic restart.
     want_running: bool,
     next_restart: Option<Instant>,
@@ -1016,15 +1059,8 @@ impl Manager {
         };
         let start_number = if resume { next_segment_number(&dir) } else { 0 };
 
-        let mut list = candidates(&probe, s.scale_height > 0);
-        if resume {
-            if let Some((enc, direct)) = self.working {
-                if let Some(pos) = list.iter().position(|c| c.enc == enc && c.direct == direct) {
-                    let first = list.remove(pos);
-                    list.insert(0, first);
-                }
-            }
-        }
+        let working = if resume { self.working } else { None };
+        let list = attempt_order(candidates(&probe, s.scale_height > 0), working);
 
         let mut last_error = String::from("Kein Encoder konnte gestartet werden.");
         for cand in list {
@@ -1072,6 +1108,10 @@ impl Manager {
                 } else {
                     tail
                 };
+                if cand.direct {
+                    // Give a screen switch a moment before the next try.
+                    thread::sleep(Duration::from_millis(800));
+                }
                 // Remove only what this attempt wrote, the older buffer stays.
                 for seg in all_segments(&dir) {
                     if segment_index(&seg).map(|n| n >= start_number).unwrap_or(false) {
@@ -1081,7 +1121,8 @@ impl Manager {
                 continue;
             }
             log::info!("Capture running with {label}");
-            self.working = Some((cand.enc, cand.direct));
+            raise_priority(&rec.child);
+            self.working = Some(cand.enc);
             self.buffer_dir = Some(dir.clone());
             let enc = rec.encoder.clone();
             self.rec = Some(rec);
@@ -1280,5 +1321,48 @@ impl Manager {
                 message: format!("Speicher-Thread konnte nicht gestartet werden: {e}"),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[Candidate]) -> Vec<(Enc, bool)> {
+        list.iter().map(|c| (c.enc, c.direct)).collect()
+    }
+
+    /// A one-off failure of the GPU path must not keep the capture on the slow CPU path.
+    #[test]
+    fn resume_after_cpu_fallback_tries_the_gpu_path_first() {
+        let probe = Probe {
+            nvenc: true,
+            qsv: true,
+            amf: false,
+            ddagrab: true,
+        };
+        let list = attempt_order(candidates(&probe, false), Some(Enc::Nvenc));
+        assert_eq!(
+            names(&list),
+            vec![
+                (Enc::Nvenc, true),
+                (Enc::Nvenc, true),
+                (Enc::Nvenc, false),
+                (Enc::Qsv, false),
+                (Enc::X264, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_working_encoder_is_tried_first() {
+        let probe = Probe {
+            nvenc: true,
+            qsv: true,
+            amf: false,
+            ddagrab: true,
+        };
+        let list = attempt_order(candidates(&probe, false), Some(Enc::Qsv));
+        assert_eq!(names(&list)[0], (Enc::Qsv, false));
     }
 }

@@ -23,6 +23,7 @@ DeuClip is a lightweight clip tool for Windows. It keeps the last seconds of you
 - File name: `clip_YYYY-MM-DD_HH-MM-SS_<hotkey number>.mp4`
 - Capture via FFmpeg with `ddagrab` (Desktop Duplication), no screenshot loops in Rust
 - Encoder order: `h264_nvenc`, then `h264_qsv`, then `h264_amf`, fallback `libx264` with preset `ultrafast`
+- Light on the GPU: NVENC runs with the fast preset `p2` (about 8 % video encoder load at 1080p60 on an RTX 3060), and FFmpeg gets a higher GPU and CPU priority so clips do not stutter as easily when a game uses the whole GPU
 - Rolling buffer of 1-second segments, clips are joined with the concat demuxer without re-encoding (`-c copy`)
 - The buffer only keeps the longest clip length plus 10 seconds in the temp folder (70 seconds with the default 30 s and 60 s), older segments are deleted every 2 seconds and everything is removed on exit, so nothing piles up on the disk when you do not save a clip
 - Records the system sound and optionally the default microphone via WASAPI, encoded as AAC into the same segments, so audio needs no extra disk space. By default all active output devices are recorded and mixed (speakers, headset, virtual devices), new or removed devices are picked up while recording. Turn the option off to record only the Windows default device, for example when a virtual mixer forwards audio to a second device and it is heard twice in the clip
