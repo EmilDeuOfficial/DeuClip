@@ -38,7 +38,9 @@ const RATE: u32 = 48_000;
 const CHANNELS: u16 = 2;
 const BLOCK_ALIGN: usize = 8;
 /// The mix is sent this many frames behind real time, so that all packets have arrived.
-const LATENCY: u64 = RATE as u64 / 10;
+/// Keep it small: FFmpeg holds the screen capture back while the audio lags behind the
+/// video. With 100 ms here the clips only got about 35 new pictures per second.
+const LATENCY: u64 = RATE as u64 / 25;
 /// Packets that deviate less than this from the end of the previous one are joined seamlessly.
 const SNAP: i64 = RATE as i64 / 20;
 

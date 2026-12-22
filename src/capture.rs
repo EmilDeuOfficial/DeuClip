@@ -1,8 +1,7 @@
 //! Capture engine: FFmpeg as a child process (ddagrab), segment buffer and clip creation.
 //!
 //! FFmpeg continuously writes segments of about 1 second (MPEG-TS) into a temporary
-//! folder. On a hotkey the latest segments are joined into an MP4 with the concat
-//! demuxer, without re-encoding.
+//! folder. On a hotkey the latest segments are joined into an MP4 without re-encoding.
 
 use crate::audio::{AudioFormat, AudioHandle, Source};
 use crate::config::Quality;
@@ -12,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command as Proc, Stdio};
+use std::process::{Child, ChildStdin, Command as Proc, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -490,6 +489,12 @@ fn attempt_order(mut list: Vec<Candidate>, working: Option<Enc>) -> Vec<Candidat
     list
 }
 
+/// Output of the recording: 1 second MPEG-TS segments. The timestamps keep running
+/// across the segments, so joining them gives back the recorded timeline exactly.
+const SEGMENT_ARGS: &[&str] = &[
+    "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
+];
+
 fn build_args(
     s: &Settings,
     cand: Candidate,
@@ -586,10 +591,7 @@ fn build_args(
             "-map", "0:v", "-map", "[aout]", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
         ]),
     }
-    push(&[
-        "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
-        "-reset_timestamps", "1",
-    ]);
+    push(SEGMENT_ARGS);
     let start = start_number.to_string();
     push(&["-segment_start_number", &start]);
     a.push(dir.join("seg_%08d.ts").to_string_lossy().into_owned());
@@ -767,6 +769,42 @@ struct SavedClip {
     partial: bool,
 }
 
+/// Joins the segments into an MP4 without re-encoding. MPEG-TS can simply be
+/// concatenated, the bytes are streamed to FFmpeg. After a restart of the capture the
+/// timestamps start again, FFmpeg closes such a jump by itself.
+/// The concat demuxer is not used: it places every file by its length, which the audio
+/// stretches a little, so the video hitched about once a second.
+fn join_segments(ffmpeg: &Path, segments: &[PathBuf], out: &Path) -> std::io::Result<Output> {
+    let mut child = proc(ffmpeg)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0"])
+        .args(["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"])
+        .arg(out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdin = child.stdin.take();
+    let segments = segments.to_vec();
+    let feeder = thread::spawn(move || -> std::io::Result<()> {
+        let Some(mut stdin) = stdin else { return Ok(()) };
+        for seg in segments {
+            std::io::copy(&mut fs::File::open(seg)?, &mut stdin)?;
+        }
+        Ok(())
+    });
+    let output = child.wait_with_output()?;
+    // A segment that could not be read would silently shorten the clip. If FFmpeg
+    // failed itself, its own message says more than the broken pipe here.
+    let fed = feeder.join();
+    if output.status.success() {
+        if let Ok(Err(e)) = fed {
+            let _ = fs::remove_file(out);
+            return Err(e);
+        }
+    }
+    Ok(output)
+}
+
 fn save_clip(
     ffmpeg: &Path,
     buffer_dir: &Path,
@@ -795,24 +833,7 @@ fn save_clip(
         n += 1;
     }
 
-    let mut list = String::new();
-    for seg in chosen {
-        let p = seg.to_string_lossy().replace('\\', "/").replace('\'', "'\\''");
-        list.push_str(&format!("file '{p}'\n"));
-    }
-    let list_path = buffer_dir.join(format!("concat_{}_{}.txt", slot + 1, stamp));
-    fs::write(&list_path, list).map_err(|e| format!("Concat-Liste nicht schreibbar: {e}"))?;
-
-    let output = proc(ffmpeg)
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
-        .arg(&list_path)
-        .args(["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart"])
-        .arg(&out)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output();
-    let _ = fs::remove_file(&list_path);
+    let output = join_segments(ffmpeg, chosen, &out);
 
     match output {
         Ok(o) if o.status.success() => Ok(SavedClip {
@@ -1364,5 +1385,46 @@ mod tests {
         };
         let list = attempt_order(candidates(&probe, false), Some(Enc::Qsv));
         assert_eq!(names(&list)[0], (Enc::Qsv, false));
+    }
+
+    /// Every join must continue exactly where the segment before ended, otherwise the
+    /// clip hitches about once a second. Needs ffmpeg in the PATH.
+    #[test]
+    fn a_saved_clip_has_no_gaps_between_the_segments() {
+        let ffmpeg = Path::new("ffmpeg");
+        if proc(ffmpeg).arg("-version").output().is_err() {
+            eprintln!("skipped: ffmpeg is not in the PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("deuclip_join_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let recorded = proc(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args(["-f", "lavfi", "-i", "testsrc2=r=60:s=320x180", "-f", "lavfi", "-i", "sine=r=48000"])
+            .args(["-t", "8", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+            .args(["-g", "60", "-bf", "0", "-c:a", "aac", "-ac", "2"])
+            .args(SEGMENT_ARGS)
+            .arg(dir.join("seg_%08d.ts"))
+            .status()
+            .unwrap();
+        assert!(recorded.success());
+
+        let clip = save_clip(ffmpeg, &dir, &dir, 0, 6, false).unwrap();
+        let probed = proc(Path::new("ffprobe"))
+            .args(["-v", "error", "-select_streams", "v:0"])
+            .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+            .arg(&clip.path)
+            .output()
+            .unwrap();
+        let pts: Vec<f64> = String::from_utf8_lossy(&probed.stdout)
+            .split_whitespace()
+            .filter_map(|v| v.trim_end_matches(',').parse().ok())
+            .collect();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(pts.len(), 360);
+        let worst = pts.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+        assert!(worst < 0.018, "gap of {:.1} ms between two frames", worst * 1000.0);
     }
 }
