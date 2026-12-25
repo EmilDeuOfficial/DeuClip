@@ -6,6 +6,7 @@ mod autostart;
 mod capture;
 mod cloak;
 mod config;
+mod game;
 mod hotkeys;
 mod instance;
 mod lastclip;

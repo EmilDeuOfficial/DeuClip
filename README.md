@@ -22,6 +22,7 @@ DeuClip is a lightweight clip tool for Windows. It keeps the last seconds of you
 - If the buffer is too short, everything available is saved and the notification says so
 - File name: `clip_YYYY-MM-DD_HH-MM-SS_<hotkey number>.mp4`
 - Capture via FFmpeg with `ddagrab` (Desktop Duplication), no screenshot loops in Rust
+- Game mode: while a fullscreen app runs on the recorded monitor, DeuClip records with `gfxcapture` (Windows Graphics Capture) instead, which tends to disturb games less, and scales on the GPU. It switches back 30 seconds after the game is gone, and also if the game capture stops delivering frames (for example on a still picture). A switch leaves a short jump in the buffer
 - Encoder order: `h264_nvenc`, then `h264_qsv`, then `h264_amf`, fallback `libx264` with preset `ultrafast`
 - Light on the GPU: NVENC runs with the fast preset `p2` (about 8 % video encoder load at 1080p60 on an RTX 3060), and FFmpeg gets a higher GPU and CPU priority so clips do not stutter as easily when a game uses the whole GPU
 - Rolling buffer of 1-second segments, the segments keep running timestamps and are joined without re-encoding (`-c copy`), so there is no hitch at the joins

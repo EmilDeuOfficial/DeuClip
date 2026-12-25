@@ -1,10 +1,12 @@
-//! Capture engine: FFmpeg as a child process (ddagrab), segment buffer and clip creation.
+//! Capture engine: FFmpeg as a child process (ddagrab, or gfxcapture while a game runs),
+//! segment buffer and clip creation.
 //!
 //! FFmpeg continuously writes segments of about 1 second (MPEG-TS) into a temporary
 //! folder. On a hotkey the latest segments are joined into an MP4 without re-encoding.
 
 use crate::audio::{AudioFormat, AudioHandle, Source};
 use crate::config::Quality;
+use crate::game::{self, GameMode};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -48,6 +50,8 @@ const STARTUP_CHECK: Duration = Duration::from_millis(2200);
 pub struct MonitorInfo {
     /// Output index (output_idx for ddagrab).
     pub index: u32,
+    /// Windows monitor handle (HMONITOR), for gfxcapture.
+    pub handle: usize,
     /// Top left corner on the virtual desktop.
     pub x: i32,
     pub y: i32,
@@ -240,6 +244,7 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
                         .unwrap_or_default();
                     result.push(MonitorInfo {
                         index: i,
+                        handle: desc.Monitor.0 as usize,
                         x: r.left,
                         y: r.top,
                         friendly,
@@ -315,6 +320,7 @@ fn friendly_names() -> Vec<(String, String)> {
 
 fn fallback_monitors() -> Vec<MonitorInfo> {
     vec![MonitorInfo {
+        handle: 0,
         index: 0,
         x: 0,
         y: 0,
@@ -331,6 +337,7 @@ struct Probe {
     qsv: bool,
     amf: bool,
     ddagrab: bool,
+    gfxcapture: bool,
 }
 
 fn run_text(ffmpeg: &Path, args: &[&str]) -> String {
@@ -351,6 +358,7 @@ fn probe(ffmpeg: &Path) -> Probe {
         qsv: encoders.contains("h264_qsv"),
         amf: encoders.contains("h264_amf"),
         ddagrab: filters.contains("ddagrab"),
+        gfxcapture: filters.contains("gfxcapture"),
     }
 }
 
@@ -451,28 +459,30 @@ impl Enc {
 #[derive(Clone, Copy)]
 struct Candidate {
     enc: Enc,
-    /// true: frames stay on the GPU (only without scaling).
+    /// true: frames stay on the GPU (with ddagrab only without scaling).
     direct: bool,
+    /// true: Windows Graphics Capture instead of Desktop Duplication, used while a game runs.
+    game: bool,
 }
 
 fn candidates(p: &Probe, scaled: bool) -> Vec<Candidate> {
     let mut list = Vec::new();
     if p.nvenc {
         if !scaled {
-            list.push(Candidate { enc: Enc::Nvenc, direct: true });
+            list.push(Candidate { enc: Enc::Nvenc, direct: true, game: false });
         }
-        list.push(Candidate { enc: Enc::Nvenc, direct: false });
+        list.push(Candidate { enc: Enc::Nvenc, direct: false, game: false });
     }
     if p.qsv {
-        list.push(Candidate { enc: Enc::Qsv, direct: false });
+        list.push(Candidate { enc: Enc::Qsv, direct: false, game: false });
     }
     if p.amf {
         if !scaled {
-            list.push(Candidate { enc: Enc::Amf, direct: true });
+            list.push(Candidate { enc: Enc::Amf, direct: true, game: false });
         }
-        list.push(Candidate { enc: Enc::Amf, direct: false });
+        list.push(Candidate { enc: Enc::Amf, direct: false, game: false });
     }
-    list.push(Candidate { enc: Enc::X264, direct: false });
+    list.push(Candidate { enc: Enc::X264, direct: false, game: false });
     list
 }
 
@@ -495,12 +505,39 @@ const SEGMENT_ARGS: &[&str] = &[
     "-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
 ];
 
+/// While a game runs, the game capture is tried before everything else. It scales on
+/// the GPU itself, so frames stay there at every clip resolution.
+fn with_game_capture(mut list: Vec<Candidate>, probe: &Probe, game: bool) -> Vec<Candidate> {
+    if game && probe.gfxcapture && probe.nvenc {
+        list.insert(0, Candidate { enc: Enc::Nvenc, direct: true, game: true });
+    }
+    list
+}
+
+/// The capture source of a candidate. `monitor` is needed for the game capture.
+fn video_source(s: &Settings, cand: Candidate, monitor: Option<&MonitorInfo>) -> String {
+    let fps = s.fps.max(1);
+    let Some(mon) = monitor.filter(|_| cand.game) else {
+        return format!("ddagrab=output_idx={}:framerate={}:draw_mouse=1", s.monitor_index, fps);
+    };
+    let mut source = format!("gfxcapture=hmonitor={}:max_framerate={fps}:capture_cursor=1", mon.handle);
+    let height = s.scale_height as i64;
+    if height > 0 && height < mon.height as i64 {
+        // The same even width that the scale filter picks for -2.
+        let (w, h) = (mon.width as i64, mon.height as i64);
+        let width = (height * w + h) / (2 * h) * 2;
+        source.push_str(&format!(":width={width}:height={height}:resize_mode=scale"));
+    }
+    source
+}
+
 fn build_args(
     s: &Settings,
     cand: Candidate,
     dir: &Path,
     start_number: u32,
     audio: &[(AudioFormat, u16)],
+    monitor: Option<&MonitorInfo>,
 ) -> Vec<String> {
     let q = s.quality.value().to_string();
     let fps = s.fps.max(1);
@@ -511,11 +548,7 @@ fn build_args(
         }
     };
     push(&["-hide_banner", "-loglevel", "warning", "-f", "lavfi", "-i"]);
-    let source = format!(
-        "ddagrab=output_idx={}:framerate={}:draw_mouse=1",
-        s.monitor_index, fps
-    );
-    a.push(source);
+    a.push(video_source(s, cand, monitor));
 
     // Audio inputs: raw samples that this process streams over a local TCP connection.
     for (format, port) in audio {
@@ -582,6 +615,10 @@ fn build_args(
     }
     let gop = fps.to_string();
     push(&["-g", &gop, "-bf", "0"]);
+    if cand.game {
+        // Frames only arrive when the picture changes, the clip needs a constant rate.
+        push(&["-fps_mode", "cfr", "-r", &gop]);
+    }
     match audio.len() {
         0 => push(&["-an"]),
         1 => push(&["-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"]),
@@ -607,6 +644,8 @@ struct Recorder {
     stdin: Option<ChildStdin>,
     dir: PathBuf,
     encoder: String,
+    /// Records with the game capture.
+    game: bool,
     started: Instant,
     /// Set by the log reader when ddagrab reports that Windows took the screen away
     /// (DXGI_ERROR_ACCESS_LOST). With an audio input FFmpeg keeps running after that.
@@ -698,6 +737,7 @@ fn spawn_ffmpeg(ffmpeg: &Path, args: &[String], dir: &Path, encoder: &str) -> Re
         stdin,
         dir: dir.to_path_buf(),
         encoder: encoder.to_string(),
+        game: false,
         started: Instant::now(),
         failed,
         last_index: None,
@@ -879,6 +919,9 @@ impl Engine {
                     job: create_job(),
                     buffer_dir: None,
                     working: None,
+                    game: GameMode::default(),
+                    game_possible: false,
+                    monitor_rect: None,
                     want_running: false,
                     next_restart: None,
                     restart_attempts: 0,
@@ -923,6 +966,10 @@ struct Manager {
     buffer_dir: Option<PathBuf>,
     /// Encoder that worked last, tried first after an interruption.
     working: Option<Enc>,
+    /// Switches to the game capture while a fullscreen app runs on the recorded monitor.
+    game: GameMode,
+    game_possible: bool,
+    monitor_rect: Option<(i32, i32, i32, i32)>,
     /// false after Stop or before the first Start: no automatic restart.
     want_running: bool,
     next_restart: Option<Instant>,
@@ -1082,10 +1129,18 @@ impl Manager {
 
         let working = if resume { self.working } else { None };
         let list = attempt_order(candidates(&probe, s.scale_height > 0), working);
+        let monitor = list_monitors().into_iter().find(|m| m.index == s.monitor_index);
+        self.monitor_rect = monitor
+            .as_ref()
+            .map(|m| (m.x, m.y, m.x + m.width, m.y + m.height));
+        self.game_possible = probe.gfxcapture && probe.nvenc && monitor.is_some();
+        let list = with_game_capture(list, &probe, self.game.active() && monitor.is_some());
 
         let mut last_error = String::from("Kein Encoder konnte gestartet werden.");
         for cand in list {
-            let label = if cand.direct {
+            let label = if cand.game {
+                format!("{} (GPU direct, game capture)", cand.enc.name())
+            } else if cand.direct {
                 format!("{} (GPU direct)", cand.enc.name())
             } else {
                 cand.enc.name().to_string()
@@ -1093,7 +1148,7 @@ impl Manager {
             let audio = self.open_audio(s);
             let specs: Vec<(AudioFormat, u16)> =
                 audio.iter().map(|a| (a.format.clone(), a.port)).collect();
-            let args = build_args(s, cand, &dir, start_number, &specs);
+            let args = build_args(s, cand, &dir, start_number, &specs, monitor.as_ref());
             log::info!("Starting FFmpeg with {label} ({} audio source(s))", specs.len());
             let mut rec = match spawn_ffmpeg(&s.ffmpeg, &args, &dir, &label) {
                 Ok(r) => r,
@@ -1143,6 +1198,7 @@ impl Manager {
             }
             log::info!("Capture running with {label}");
             raise_priority(&rec.child);
+            rec.game = cand.game;
             self.working = Some(cand.enc);
             self.buffer_dir = Some(dir.clone());
             let enc = rec.encoder.clone();
@@ -1255,8 +1311,15 @@ impl Manager {
             }
         }
         if let Some(msg) = failure {
+            // Whatever stopped the game capture (e.g. a still picture): back to
+            // Desktop Duplication until the game is gone.
+            if self.rec.as_ref().is_some_and(|r| r.game) {
+                self.game.block();
+            }
             self.capture_lost(msg);
         }
+
+        self.follow_game();
 
         // A stable capture resets the retry counter.
         if let Some(rec) = &self.rec {
@@ -1293,6 +1356,29 @@ impl Manager {
                     }
                 }
             }
+        }
+    }
+
+    /// Restarts the capture when a game appears or is gone. The buffer is kept.
+    fn follow_game(&mut self) {
+        let Some(monitor) = self.monitor_rect.filter(|_| self.game_possible && self.want_running) else {
+            return;
+        };
+        let changed = self.game.update(game::fullscreen_app_on(monitor), Instant::now());
+        let wanted = self.game.active();
+        if !changed || self.rec.as_ref().map_or(true, |r| r.game == wanted) {
+            return;
+        }
+        log::info!(
+            "{}",
+            if wanted { "Fullscreen app found, switching to the game capture" } else { "Fullscreen app gone, switching back" }
+        );
+        if let Some(rec) = self.rec.take() {
+            rec.stop(false);
+        }
+        let Some(settings) = self.settings.clone() else { return };
+        if let Err((msg, _)) = self.begin(&settings, true) {
+            self.schedule_restart(msg);
         }
     }
 
@@ -1361,6 +1447,7 @@ mod tests {
             qsv: true,
             amf: false,
             ddagrab: true,
+            gfxcapture: false,
         };
         let list = attempt_order(candidates(&probe, false), Some(Enc::Nvenc));
         assert_eq!(
@@ -1382,6 +1469,7 @@ mod tests {
             qsv: true,
             amf: false,
             ddagrab: true,
+            gfxcapture: false,
         };
         let list = attempt_order(candidates(&probe, false), Some(Enc::Qsv));
         assert_eq!(names(&list)[0], (Enc::Qsv, false));
@@ -1426,5 +1514,72 @@ mod tests {
         assert_eq!(pts.len(), 360);
         let worst = pts.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
         assert!(worst < 0.018, "gap of {:.1} ms between two frames", worst * 1000.0);
+    }
+
+    fn monitor() -> MonitorInfo {
+        MonitorInfo {
+            index: 0,
+            handle: 65537,
+            x: 0,
+            y: 0,
+            name: String::new(),
+            friendly: String::new(),
+            width: 1920,
+            height: 1080,
+            primary: true,
+        }
+    }
+
+    fn settings(scale_height: u32) -> Settings {
+        Settings {
+            ffmpeg: PathBuf::from("ffmpeg"),
+            monitor_index: 0,
+            fps: 60,
+            scale_height,
+            quality: Quality::High,
+            audio_system: false,
+            audio_all_devices: false,
+            audio_mic: false,
+        }
+    }
+
+    const GAME: Candidate = Candidate {
+        enc: Enc::Nvenc,
+        direct: true,
+        game: true,
+    };
+
+    #[test]
+    fn a_running_game_puts_the_game_capture_first() {
+        let probe = Probe {
+            nvenc: true,
+            qsv: false,
+            amf: false,
+            ddagrab: true,
+            gfxcapture: true,
+        };
+        let list = with_game_capture(candidates(&probe, true), &probe, true);
+        assert!(list[0].game && list[0].direct);
+        assert!(!list[1].game);
+        let off = with_game_capture(candidates(&probe, false), &probe, false);
+        assert!(off.iter().all(|c| !c.game));
+    }
+
+    #[test]
+    fn game_capture_uses_the_monitor_and_keeps_a_constant_frame_rate() {
+        let args = build_args(&settings(0), GAME, Path::new("x"), 0, &[], Some(&monitor())).join(" ");
+        assert!(args.contains("gfxcapture=hmonitor=65537:max_framerate=60"), "{args}");
+        assert!(args.contains("-fps_mode cfr -r 60"), "{args}");
+        assert!(!args.contains("ddagrab") && !args.contains("-vf") && !args.contains("width="), "{args}");
+    }
+
+    #[test]
+    fn game_capture_scales_on_the_gpu_to_the_same_size() {
+        let args = build_args(&settings(720), GAME, Path::new("x"), 0, &[], Some(&monitor())).join(" ");
+        assert!(args.contains(":width=1280:height=720:resize_mode=scale"), "{args}");
+        assert!(!args.contains("-vf"), "{args}");
+        // A clip resolution above the screen is never scaled up.
+        let args = build_args(&settings(2160), GAME, Path::new("x"), 0, &[], Some(&monitor())).join(" ");
+        assert!(!args.contains("width="), "{args}");
     }
 }
